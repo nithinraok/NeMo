@@ -212,6 +212,12 @@ class LhotseDataLoadingConfig:
     # this selects per config and after the reader; see docs/source/dataloaders.rst for when to use which.
     custom_field_filter: dict[str, Any] | None = None
 
+    # 2.6 Strict boolean metadata selection, applied before tokenization and augmentation.
+    # Missing flags are rejected when enabled. Source manifests are never rewritten.
+    keep_high_quality_only: bool = False
+    # Drop missing/blank supervision targets (e.g. when text_field="tn_raw").
+    skip_empty_text: bool = False
+
     # 3. Supported existing NeMo options.
     shuffle: bool = False
     sample_rate: int = 16000
