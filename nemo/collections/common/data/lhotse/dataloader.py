@@ -183,6 +183,8 @@ class LhotseDataLoadingConfig:
     # 2.5 Keep only utterances flagged high_quality in the manifest (Granary-v2 field).
     # Default False = use all data; the filter is not installed unless this is True.
     keep_high_quality_only: bool = False
+    # Drop missing/blank supervision targets (e.g. when text_field="tn_raw"); a leaf's own value overrides.
+    skip_empty_text: bool = False
 
     # 3. Supported existing NeMo options.
     shuffle: bool = False
