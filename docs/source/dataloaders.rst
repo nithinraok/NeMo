@@ -984,6 +984,17 @@ Build indexes before training with ``python scripts/dataloading/build_indexes.py
 never builds them at startup: a missing index raises ``MissingIndexError``, which
 lists the missing files.
 
+For large indexed mixtures read with Lhotse 2.0.0a6, set
+``cache_indexed_restore_capabilities: true`` at the top level to avoid
+repeatedly traversing the source graph for every buffered cut during worker
+state capture. Lhotse 2.0.1's ``DynamicBucketer`` checks each restore source
+once per save or restore, so new runs on 2.0.1 do not need it; the option stays
+for recipes written for 2.0.0a6. It caches a structural capability and does
+not change source weights, filtering, or sample order. The default is
+``false`` to preserve existing checkpoint graphs. Keep the setting unchanged on
+resume: native checkpoints record the added cache nodes and reject restoration
+into a graph with different node types.
+
 Per-adapter support
 ^^^^^^^^^^^^^^^^^^^
 
