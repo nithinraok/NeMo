@@ -31,6 +31,7 @@ def test_shared_initialization_and_added_width():
     for kwargs in (
         {},
         {'local_attention_heads': 1},
+        {'global_attention_layers': [1]},
         {'extra_attention_dim': 16, 'extra_attention_heads': 1, 'extra_attention_context': (1, 1)},
         {'extra_attention_dim': 16, 'extra_attention_heads': 1},
     ):
@@ -43,21 +44,23 @@ def test_shared_initialization_and_added_width():
         state = model.state_dict()
         for name, value in baseline.items():
             assert torch.equal(value, state[name]), name
-    for name, value in models[2].state_dict().items():
-        assert torch.equal(value, models[3].state_dict()[name]), name
+    for name, value in models[3].state_dict().items():
+        assert torch.equal(value, models[4].state_dict()[name]), name
     counts = [sum(p.numel() for p in m.parameters()) for m in models]
-    assert counts[0] == counts[1]
-    assert counts[2] == counts[3] == counts[0] + 2 * (4 * 64 * 16 + 64 + 2 * 64 + 4 * 16)
-    assert models[2].layers[0].extra_attn.w_qkv.weight.shape == (48, 64)
-    assert models[2].layers[0].extra_attn.out_proj.weight.shape == (64, 16)
+    assert counts[0] == counts[1] == counts[2]
+    assert set(models[2].state_dict()) == set(baseline)
+    assert counts[3] == counts[4] == counts[0] + 2 * (4 * 64 * 16 + 64 + 2 * 64 + 4 * 16)
+    assert models[3].layers[0].extra_attn.w_qkv.weight.shape == (48, 64)
+    assert models[3].layers[0].extra_attn.out_proj.weight.shape == (64, 16)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('variant', ['baseline', 'mixed', 'local', 'global'])
+@pytest.mark.parametrize('variant', ['baseline', 'mixed', 'interleaved', 'local', 'global'])
 def test_flex_matches_dense_reference_and_backward(monkeypatch, variant):
     options = {
         'baseline': {},
         'mixed': dict(local_attention_heads=1, local_attention_context=(1, 1)),
+        'interleaved': dict(global_attention_layers=[1], local_attention_context=(1, 1)),
         'local': dict(extra_attention_dim=16, extra_attention_heads=1, extra_attention_context=(1, 1)),
         'global': dict(extra_attention_dim=16, extra_attention_heads=1),
     }
@@ -88,6 +91,11 @@ def test_flex_matches_dense_reference_and_backward(monkeypatch, variant):
         assert calls[0][0, 0, 5, 0]  # Global head sees distant keys.
         assert not calls[0][0, 3, 5, 0]
         assert calls[0][0, 3, 5, 4] and calls[0][0, 3, 5, 6]
+    if variant == 'interleaved':
+        assert len(calls) == 2  # One attention call per layer: layer 0 local, layer 1 global.
+        assert not calls[0][0, 0, 5, 0] and not calls[0][0, 0, 5, 7]
+        assert calls[0][0, 0, 5, 4] and calls[0][0, 0, 5, 5] and calls[0][0, 0, 5, 6]
+        assert calls[1][0, 0, 5, 0] and calls[1][0, 0, 5, 10]
     if variant == 'local':
         assert not calls[1][0, 0, 5, 0]
         assert calls[1][0, 0, 5, 4] and calls[1][0, 0, 5, 6]
@@ -107,6 +115,13 @@ def test_flex_matches_dense_reference_and_backward(monkeypatch, variant):
         dict(local_attention_context=(-1, 4)),
         dict(extra_attention_dim=24, extra_attention_heads=1),
         dict(extra_attention_dim=16, extra_attention_context=(-1, 4)),
+        dict(global_attention_layers=[2]),
+        dict(global_attention_layers=[-1]),
+        dict(global_attention_layers=[1, 1]),
+        dict(global_attention_layers=[True]),
+        dict(global_attention_layers=[1], local_attention_heads=1),
+        dict(global_attention_layers=[1], extra_attention_dim=16, extra_attention_heads=1),
+        dict(global_attention_layers=[1], attn_mode='causal'),
     ],
 )
 def test_reject_invalid_locality_config(kwargs):
@@ -115,21 +130,23 @@ def test_reject_invalid_locality_config(kwargs):
 
 
 @pytest.mark.unit
-def test_unsupported_execution_paths_fail_explicitly():
-    model = encoder(local_attention_heads=1)
+@pytest.mark.parametrize('kwargs', [dict(local_attention_heads=1), dict(global_attention_layers=[1])])
+def test_unsupported_execution_paths_fail_explicitly(kwargs):
+    model = encoder(**kwargs)
     with pytest.raises(NotImplementedError, match='padded offline'):
         model.forward_sequence_packed(torch.randn(1, 8, 10), torch.tensor([10]))
     with pytest.raises(NotImplementedError, match='streaming'):
-        module.StreamingTransformerEncoder(d_model=64, n_heads=4, n_layers=1, local_attention_heads=1)
+        module.StreamingTransformerEncoder(d_model=64, n_heads=4, n_layers=2, **kwargs)
 
 
 @pytest.mark.unit
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='Compiled FlexAttention backward requires CUDA')
-@pytest.mark.parametrize('variant', ['baseline', 'mixed', 'local', 'global'])
+@pytest.mark.parametrize('variant', ['baseline', 'mixed', 'interleaved', 'local', 'global'])
 def test_cuda_backward_with_production_head_dimensions(variant):
     options = {
         'baseline': {},
         'mixed': dict(local_attention_heads=4, local_attention_context=(4, 4)),
+        'interleaved': dict(global_attention_layers=[1], local_attention_context=(4, 4)),
         'local': dict(extra_attention_dim=320, extra_attention_heads=4, extra_attention_context=(4, 4)),
         'global': dict(extra_attention_dim=320, extra_attention_heads=4),
     }

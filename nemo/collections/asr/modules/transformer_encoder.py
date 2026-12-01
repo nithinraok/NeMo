@@ -844,6 +844,10 @@ class TransformerEncoder(nn.Module):
         local_attention_heads: Number of final heads restricted to local_attention_context (left, right).
             Zero preserves the global baseline. Context is measured in encoder frames, after subsampling.
         local_attention_context: Nonnegative left/right bounds, including the query itself (4, 4 gives nine frames).
+        global_attention_layers: Optional layer-level interleaving of local and global attention, as in Gemma-style
+            LLMs. When set, the listed zero-based layers keep full (global) attention and every other layer restricts
+            all of its heads to ``local_attention_context``. ``None`` (default) keeps every layer global. Parameters
+            are unchanged; only the attention mask differs. Cannot be combined with local or added attention heads.
         extra_attention_dim: Inner width of an optional second pre-norm residual attention stage before the FFN.
             Zero disables it. The added stage does not replace or widen the existing global attention/FFN.
         extra_attention_heads: Number of heads in the added stage; preserve the base per-head dimension.
@@ -888,6 +892,7 @@ class TransformerEncoder(nn.Module):
         causal_tail_block_size: int = 1,
         local_attention_heads: int = 0,
         local_attention_context: Sequence[int] = (4, 4),
+        global_attention_layers: Optional[Sequence[int]] = None,
         extra_attention_dim: int = 0,
         extra_attention_heads: int = 4,
         extra_attention_context: Optional[Sequence[int]] = None,
@@ -911,8 +916,20 @@ class TransformerEncoder(nn.Module):
             or extra_attention_dim // extra_attention_heads != d_model // n_heads
         ):
             raise ValueError("Added attention must preserve the base per-head dimension for shared RoPE.")
+        if global_attention_layers is not None:
+            global_attention_layers = list(global_attention_layers)
+            if any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < n_layers for i in global_attention_layers):
+                raise ValueError("global_attention_layers must hold layer indices in [0, n_layers).")
+            if len(set(global_attention_layers)) != len(global_attention_layers):
+                raise ValueError("global_attention_layers must not repeat a layer index.")
+            if local_attention_heads or extra_attention_dim:
+                raise ValueError("global_attention_layers cannot be combined with local or added attention heads.")
+            if attn_mode != "full" or causal_tail_len:
+                raise ValueError("global_attention_layers requires attn_mode='full' without a causal tail.")
+            global_attention_layers = tuple(sorted(global_attention_layers))
         self.local_attention_heads = local_attention_heads
         self.local_attention_context = tuple(local_attention_context)
+        self.global_attention_layers = global_attention_layers
         self.extra_attention_dim = extra_attention_dim
         self.extra_attention_heads = extra_attention_heads
         self.extra_attention_context = None if extra_attention_context is None else tuple(extra_attention_context)
@@ -1135,6 +1152,14 @@ class TransformerEncoder(nn.Module):
         block_mask = create_block_mask(
             mask_mod, B=B, H=self.n_heads if self.local_attention_heads else 1, Q_LEN=T, KV_LEN=T, device=x.device
         )
+        layer_masks = [block_mask] * len(self.layers)
+        if self.global_attention_layers is not None:
+            local_layer_mod = and_masks(mask_mod, _make_sliding_window_mod(*self.local_attention_context))
+            local_block_mask = create_block_mask(local_layer_mod, B=B, H=1, Q_LEN=T, KV_LEN=T, device=x.device)
+            layer_masks = [
+                block_mask if index in self.global_attention_layers else local_block_mask
+                for index in range(len(self.layers))
+            ]
         extra_block_mask = None
         if self.extra_attention_dim:
             extra_mod = self._build_mask_mod(length)
@@ -1144,8 +1169,8 @@ class TransformerEncoder(nn.Module):
         # For ``abs_pos`` the positional information is already baked into ``x``, so we don't
         # need to thread ``pos_emb`` through each layer; only ``rel_pos`` consumes it.
         layer_pos_emb = pos_emb if self.self_attention_model == "rel_pos" else None
-        for layer in self.layers:
-            x = layer(x, block_mask=block_mask, pos_emb=layer_pos_emb, extra_block_mask=extra_block_mask)
+        for layer, layer_mask in zip(self.layers, layer_masks):
+            x = layer(x, block_mask=layer_mask, pos_emb=layer_pos_emb, extra_block_mask=extra_block_mask)
 
         x = self.final_norm(x)
         if self.out_proj is not None:
@@ -1253,7 +1278,7 @@ class TransformerEncoder(nn.Module):
         Returns:
             Token-flat encoded states and their validated packing metadata.
         """
-        if self.local_attention_heads or self.extra_attention_dim:
+        if self.local_attention_heads or self.extra_attention_dim or self.global_attention_layers is not None:
             raise NotImplementedError("Local/added attention currently uses the padded offline execution path.")
         if self.self_attention_model == "rel_pos" and not getattr(self, "_packed_rel_pos_warned", False):
             logging.warning(
@@ -1507,7 +1532,7 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
                 f"but got {pre_encode_cache_size}."
             )
         self.pre_encode_cache_size = pre_encode_cache_size
-        if self.local_attention_heads or self.extra_attention_dim:
+        if self.local_attention_heads or self.extra_attention_dim or self.global_attention_layers is not None:
             raise NotImplementedError("Offline locality variants require head-aware streaming masks and added caches.")
         self.streaming_cfg = None
         self.att_context_size_all, self.att_context_probs = self._calc_context_sizes(
