@@ -95,7 +95,8 @@ def test_flex_matches_dense_reference_and_backward(monkeypatch, variant):
         assert len(calls) == 2  # One attention call per layer: layer 0 local, layer 1 global.
         assert not calls[0][0, 0, 5, 0] and not calls[0][0, 0, 5, 7]
         assert calls[0][0, 0, 5, 4] and calls[0][0, 0, 5, 5] and calls[0][0, 0, 5, 6]
-        assert calls[1][0, 0, 5, 0] and calls[1][0, 0, 5, 10]
+        global_mask = calls[1].expand(2, 4, 11, 11)  # Padding-only masks broadcast over heads and queries.
+        assert global_mask[0, 0, 5, 0] and global_mask[0, 0, 5, 10]
     if variant == 'local':
         assert not calls[1][0, 0, 5, 0]
         assert calls[1][0, 0, 5, 4] and calls[1][0, 0, 5, 6]
