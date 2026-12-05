@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
 from lhotse.lazy import IteratorNode, get_graph_origin
 from lhotse.testing.dummies import dummy_cut
 
@@ -33,6 +34,7 @@ def make_config(tmp_path, monkeypatch):
     manifest.write_text(
         json.dumps(dict(audio_filepath='0.wav', duration=0.1, shard_id=0, high_quality=True, tn_raw='Example.')) + '\n'
     )
+    create_jsonl_index(manifest)
     source = dict(type='nemo_tarred', manifest_filepath=str(manifest), tarred_audio_filepaths=str(archive))
     return make_structured_with_schema_warnings(
         dict(
@@ -96,7 +98,7 @@ def test_cached_graph_restores_exactly_and_rejects_changed_graph(tmp_path, monke
     unwrapped, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1)
     assert [identity(next(iter2)) for iter2 in [iter(unwrapped)] for _ in range(36)] == prefix + expected
     unwrapped.load_state_dict(deepcopy(state))
-    with pytest.raises(RuntimeError, match='Type mismatch'):
+    with pytest.raises(TypeError, match='Type mismatch'):
         next(iter(unwrapped))
 
 

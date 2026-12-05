@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
@@ -49,6 +50,7 @@ def hq_manifest(tmp_path):
             rows.append(row)
     path = tmp_path / 'manifest_0.jsonl'
     path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    create_jsonl_index(path)
     return dict(manifest_filepath=str(path), tarred_audio_filepaths=str(tar_path), text_field='tn_raw')
 
 
@@ -166,6 +168,7 @@ def test_indexed_mixture_skips_rejected_source(hq_manifest, monkeypatch, tmp_pat
     rows[1]['high_quality'] = True
     live_path = tmp_path / 'live.jsonl'
     live_path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    create_jsonl_index(live_path)
     config = dict(
         indexed=True,
         input_sampling_rate=16000,
@@ -208,6 +211,7 @@ def test_indexed_filtered_mixture_preserves_weights_and_resume(hq_manifest, monk
     monkeypatch.setattr('lhotse.dataset.dataloading.get_worker_partition', lambda: (0, 8))
     other = tmp_path / 'other.jsonl'
     other.write_bytes(Path(hq_manifest['manifest_filepath']).read_bytes())
+    create_jsonl_index(other)
     config = OmegaConf.create(
         dict(
             indexed=True,
