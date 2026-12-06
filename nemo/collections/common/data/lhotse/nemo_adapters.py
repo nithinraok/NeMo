@@ -16,11 +16,13 @@
 """Lhotse adapters for NeMo datasets including Parquet support."""
 
 import bisect
+import hashlib
 import os
 import random
 import re
 import tarfile
-from collections.abc import Mapping, Sequence
+from array import array
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
@@ -32,6 +34,7 @@ try:
     HAVE_PYARROW = True
 except ImportError:
     HAVE_PYARROW = False
+import numpy as np
 import soundfile
 from cytoolz import groupby
 from lhotse import AudioSource, MonoCut, Recording, SupervisionSegment
@@ -39,7 +42,7 @@ from lhotse.audio.backend import LibsndfileBackend
 from lhotse.cut import Cut
 from lhotse.dataset.dataloading import resolve_seed
 from lhotse.lazy import LazyIteratorChain, LazyJsonlIterator
-from lhotse.serialization import open_best
+from lhotse.serialization import decode_json_line, open_best
 from lhotse.utils import compute_num_samples, ifnone
 
 from nemo.collections.common.data.lhotse._compat import (
@@ -496,7 +499,18 @@ class LazyNeMoTarredIterator(IteratorNode):
         self.shard_id_to_manifest: dict[ShardKey, Iterable[dict]]
         self._shard_key_to_manifest_path: dict[ShardKey, str] = {}
         self.paths = expand_sharded_filepaths(manifest_path)
-        if len(self.paths) == 1:
+        self.tar_paths = expand_sharded_filepaths(tar_paths)
+        tar_pattern = re.compile(r"audio[^/]*_(\d+)[^/]*\.tar")
+        shard_keys, _ = _extract_unique_shard_keys(self.tar_paths, tar_pattern, path_kind="tar")
+        self.shard_id_to_tar_path: dict[ShardKey, str] = {key: path for key, path in zip(shard_keys, self.tar_paths)}
+        if len(self.paths) == 1 and len(self.tar_paths) == 1 and not indexed:
+            # One manifest file for one tar file: the whole manifest is that shard. Read it lazily, keyed by the
+            # tar's shard key, instead of grouping every row by ``shard_id`` in memory at construction time.
+            (only_key,) = self.shard_id_to_tar_path
+            self._shard_key_to_manifest_path = {only_key: self.paths[0]}
+            self.source = LazyJsonlIterator(self.paths[0])
+            self.shard_id_to_manifest = {only_key: self.source}
+        elif len(self.paths) == 1:
             if not indexed:
                 logging.warning(
                     f"You are using Lhotse dataloading for tarred audio with a non-sharded manifest. "
@@ -519,11 +533,6 @@ class LazyNeMoTarredIterator(IteratorNode):
                 key: LazyJsonlIterator(path) for key, path in self._shard_key_to_manifest_path.items()
             }
             self.source = LazyIteratorChain(*self.shard_id_to_manifest.values())
-
-        self.tar_paths = expand_sharded_filepaths(tar_paths)
-        tar_pattern = re.compile(r"audio[^/]*_(\d+)[^/]*\.tar")
-        shard_keys, _ = _extract_unique_shard_keys(self.tar_paths, tar_pattern, path_kind="tar")
-        self.shard_id_to_tar_path: dict[ShardKey, str] = {key: path for key, path in zip(shard_keys, self.tar_paths)}
 
         self.shuffle_shards = shuffle_shards
         self.shard_seed = shard_seed
@@ -1169,86 +1178,109 @@ class LazyNeMoTarredIterator(IteratorNode):
 
         # NeMo tarred manifests can have multiple JSONL entries pointing at the
         # same audio member with -subN audio_filepath suffixes (per-offset cuts).
-        for sid in shard_ids:
-            manifest_path = self._shard_key_to_manifest_path[sid] if len(self.paths) > 1 else self.paths[0]
-
-            def basename(d: dict) -> str:
-                return nemo_tar_audio_member_name(d["audio_filepath"])
-
-            shard_manifest: dict[str, list[dict]] = groupby(basename, self.shard_id_to_manifest[sid])
-            tar_path = self.shard_id_to_tar_path[sid]
-
-            if self.use_ais_get_batch:
-                # Use batch reading mode - URL-based recordings without opening tar files
-                yield from self._iter_batch_for_ais_get_batch(
-                    tar_path, shard_manifest, manifest_path, rng, extra_fields
-                )
-                continue
-            try:
-                for data, raw_audio, tar_info in self._iter_sequential(tar_path, shard_manifest, manifest_path, rng):
-                    try:
-                        meta = soundfile.info(BytesIO(raw_audio))
-                    except Exception as ex:
-                        message = (
-                            "Failed to decode streaming NeMo tarred audio member "
-                            f"{tar_info.path!r} from tar={tar_path!r} manifest={manifest_path!r}."
-                        )
-                        if self.fault_tolerant_audio_loading:
-                            logging.warning(
-                                f"Skipping corrupted audio because fault_tolerant_audio_loading=true: {message}"
-                            )
-                            continue
-                        raise RuntimeError(message) from ex
-                    recording = Recording(
-                        id=tar_info.path,
-                        sources=[
-                            AudioSource(
-                                type="memory",
-                                channels=list(range(meta.channels)),
-                                source=raw_audio,
-                            )
-                        ],
-                        sampling_rate=int(meta.samplerate),
-                        num_samples=meta.frames,
-                        duration=meta.duration,
-                    )
-                    cuts_for_recording = []
-                    for data in sorted(shard_manifest[tar_info.name], key=lambda d: d["audio_filepath"]):
-                        if manifest_entry_is_explicitly_skipped(data):
-                            continue
-                        # Cut the recording into corresponding segment and discard audio data outside the segment.
-                        cut = make_cut_with_subset_inmemory_recording(
-                            recording,
-                            offset=data.get("offset", 0.0),
-                            duration=data.get("duration"),
-                        )
-                        cut.supervisions.append(
-                            SupervisionSegment(
-                                id=cut.id,
-                                recording_id=cut.recording_id,
-                                start=0,
-                                duration=cut.duration,
-                                text=data.get(self.text_field),
-                                language=data.get(self.lang_field),
-                            )
-                        )
-                        cut.custom = _to_custom_attr_dict(data)
-                        cut.manifest_origin = manifest_path
-                        cut.tar_origin = tar_path
-                        for extra_field in extra_fields:
-                            extra_field.attach_to(cut)
-                        cuts_for_recording.append(cut)
-                    del recording  # free the memory - helps with very large audio files
-                    del raw_audio
-                    yield from cuts_for_recording
-            except tarfile.ReadError as ex:
-                message = f"Failed to read NeMo tar archive {tar_path!r} for manifest {manifest_path!r}."
-                if self.fault_tolerant_audio_loading:
-                    logging.warning(f"Skipping tar because fault_tolerant_audio_loading=true: {message}")
-                    continue
-                raise RuntimeError(message) from ex
-
+        shard_manifest = None
+        try:
+            for sid in shard_ids:
+                manifest_path = self._shard_key_to_manifest_path[sid] if len(self.paths) > 1 else self.paths[0]
+                if isinstance(shard_manifest, _ManifestOffsetIndex):
+                    shard_manifest.close()
+                shard_manifest = self._shard_manifest(sid, manifest_path)
+                tar_path = self.shard_id_to_tar_path[sid]
+                yield from self._iter_one_shard(tar_path, shard_manifest, manifest_path, rng, extra_fields)
+        finally:
+            if isinstance(shard_manifest, _ManifestOffsetIndex):
+                shard_manifest.close()
         self.epoch += 1
+
+    def _shard_manifest(self, sid: ShardKey, manifest_path: str) -> Mapping[str, list[dict]]:
+        """Tar member name -> manifest rows of one shard.
+
+        When the shard owns a local manifest file, only 16 bytes per row are kept and rows are read on demand.
+        Grouping the decoded rows instead holds a whole shard per open source in memory, which for a mix of many
+        sources with large shards exceeds host memory in every dataloader worker.
+        """
+
+        def basename(d: dict) -> str:
+            return nemo_tar_audio_member_name(d["audio_filepath"])
+
+        if (
+            sid in self._shard_key_to_manifest_path
+            and not manifest_path.endswith(".gz")
+            and os.path.isfile(manifest_path)
+        ):
+            return _ManifestOffsetIndex(manifest_path, basename)
+        return groupby(basename, self.shard_id_to_manifest[sid])
+
+    def _iter_one_shard(
+        self, tar_path: str, shard_manifest, manifest_path: str, rng: random.Random, extra_fields
+    ) -> Generator[Cut, None, None]:
+        if self.use_ais_get_batch:
+            # Use batch reading mode - URL-based recordings without opening tar files
+            yield from self._iter_batch_for_ais_get_batch(tar_path, shard_manifest, manifest_path, rng, extra_fields)
+            return
+        try:
+            for data, raw_audio, tar_info in self._iter_sequential(tar_path, shard_manifest, manifest_path, rng):
+                try:
+                    meta = soundfile.info(BytesIO(raw_audio))
+                except Exception as ex:
+                    message = (
+                        "Failed to decode streaming NeMo tarred audio member "
+                        f"{tar_info.path!r} from tar={tar_path!r} manifest={manifest_path!r}."
+                    )
+                    if self.fault_tolerant_audio_loading:
+                        logging.warning(
+                            f"Skipping corrupted audio because fault_tolerant_audio_loading=true: {message}"
+                        )
+                        continue
+                    raise RuntimeError(message) from ex
+                recording = Recording(
+                    id=tar_info.path,
+                    sources=[
+                        AudioSource(
+                            type="memory",
+                            channels=list(range(meta.channels)),
+                            source=raw_audio,
+                        )
+                    ],
+                    sampling_rate=int(meta.samplerate),
+                    num_samples=meta.frames,
+                    duration=meta.duration,
+                )
+                cuts_for_recording = []
+                for data in sorted(shard_manifest[tar_info.name], key=lambda d: d["audio_filepath"]):
+                    if manifest_entry_is_explicitly_skipped(data):
+                        continue
+                    # Cut the recording into corresponding segment and discard audio data outside the segment.
+                    cut = make_cut_with_subset_inmemory_recording(
+                        recording,
+                        offset=data.get("offset", 0.0),
+                        duration=data.get("duration"),
+                    )
+                    cut.supervisions.append(
+                        SupervisionSegment(
+                            id=cut.id,
+                            recording_id=cut.recording_id,
+                            start=0,
+                            duration=cut.duration,
+                            text=data.get(self.text_field),
+                            language=data.get(self.lang_field),
+                        )
+                    )
+                    cut.custom = _to_custom_attr_dict(data)
+                    cut.manifest_origin = manifest_path
+                    cut.tar_origin = tar_path
+                    for extra_field in extra_fields:
+                        extra_field.attach_to(cut)
+                    cuts_for_recording.append(cut)
+                del recording  # free the memory - helps with very large audio files
+                del raw_audio
+                yield from cuts_for_recording
+        except tarfile.ReadError as ex:
+            message = f"Failed to read NeMo tar archive {tar_path!r} for manifest {manifest_path!r}."
+            if self.fault_tolerant_audio_loading:
+                logging.warning(f"Skipping tar because fault_tolerant_audio_loading=true: {message}")
+                return
+            raise RuntimeError(message) from ex
 
     def __add__(self, other):
         return LazyIteratorChain(self, other)
@@ -1637,3 +1669,70 @@ def _extract_unique_shard_keys(
         occurrences[shard_id] = occurrence + 1
         keys.append((shard_id, occurrence))
     return keys, raw_ids
+
+
+class _ManifestOffsetIndex(Mapping):
+    """Tar member name -> rows of one JSONL manifest shard, read from the file on demand.
+
+    Keeps a 64-bit hash of each row's tar member name and the row's byte offset (16 bytes per row) instead of the
+    decoded rows. A lookup returns the member's rows in file order, as ``cytoolz.groupby`` does; hash collisions are
+    resolved by comparing the member names of the rows read back. ``len()`` counts distinct name hashes.
+    """
+
+    def __init__(self, path: str, key: Callable[[dict], str], buffer_bytes: int = 1 << 16):
+        self.path = path
+        self._key = key
+        self._buffer_bytes = buffer_bytes
+        self._file = None
+        hashes, offsets = array("q"), array("q")
+        position = 0
+        with open(path, "rb") as f:
+            for line in f:
+                hashes.append(_member_hash(key(decode_json_line(line))))
+                offsets.append(position)
+                position += len(line)
+        hashes = np.frombuffer(hashes, dtype=np.int64)
+        offsets = np.frombuffer(offsets, dtype=np.int64)
+        order = np.lexsort((offsets, hashes))
+        self._hashes = hashes[order]
+        self._offsets = offsets[order]
+        self._len = int(np.count_nonzero(np.diff(self._hashes))) + 1 if len(self._hashes) else 0
+
+    def __getitem__(self, name: str) -> list[dict]:
+        hashed = _member_hash(name)
+        lo = int(np.searchsorted(self._hashes, hashed, side="left"))
+        hi = int(np.searchsorted(self._hashes, hashed, side="right"))
+        rows = []
+        if lo < hi:
+            if self._file is None:
+                self._file = open(self.path, "rb", buffering=self._buffer_bytes)
+            for offset in self._offsets[lo:hi]:
+                self._file.seek(int(offset))
+                row = decode_json_line(self._file.readline())
+                if self._key(row) == name:
+                    rows.append(row)
+        if not rows:
+            raise KeyError(name)
+        return rows
+
+    def __iter__(self) -> Iterator[str]:
+        seen = set()
+        with open(self.path, "rb") as f:
+            for line in f:
+                name = self._key(decode_json_line(line))
+                if name not in seen:
+                    seen.add(name)
+                    yield name
+
+    def __len__(self) -> int:
+        return self._len
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def _member_hash(name: str) -> int:
+    """Deterministic signed 64-bit hash of a tar member name."""
+    return int.from_bytes(hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest(), "little", signed=True)
